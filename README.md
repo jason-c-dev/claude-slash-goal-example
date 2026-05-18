@@ -15,6 +15,29 @@ a deterministic headless playtest.
 Each is its own standalone game with era-appropriate gameplay (not one engine with
 a swappable skin), and each is verified independently.
 
+## Screenshots
+
+### v1 — 70s vector / oscilloscope
+
+| Title | Gameplay |
+|---|---|
+| ![v1 title screen](v1-70s-vector/shots/start.png) | ![v1 gameplay](v1-70s-vector/shots/mid-combat.png) |
+
+### v2 — 80s/90s 8-bit
+
+| Title | Gameplay |
+|---|---|
+| ![v2 title screen](v2-8bit/shots/start.png) | ![v2 gameplay](v2-8bit/shots/mid-combat.png) |
+
+### v3 — modern
+
+| Title | Gameplay (browser) |
+|---|---|
+| ![v3 title screen](v3-modern/screenshots/v3-start.png) | ![v3 gameplay](v3-modern/screenshots/v3-browser-hud.png) |
+
+(v3's gameplay shot is captured in a browser, where the HUD renders correctly; the
+headless playtest renderer stubs text drawing — see "Running a version" below.)
+
 ## Why this example exists
 
 A first attempt at this with `/goal` produced a game that passed *every clause of
