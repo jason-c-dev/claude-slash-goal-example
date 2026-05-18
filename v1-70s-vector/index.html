@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VOID LANCE — Vector MK-I</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{background:#000;image-rendering:auto;max-width:100vw;max-height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+"use strict";
+// VOID LANCE — Version 1 (70s vector / oscilloscope)
+// Pure deterministic simulation. No DOM, no canvas, no Math.random, no Date.
+// Seeded PRNG (mulberry32), fixed timestep. Single source of truth.
+
+const W = 960;
+const H = 540;
+const DT = 1 / 60;
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG (mulberry32)
+// ---------------------------------------------------------------------------
+function rng(g) {
+  let t = (g._rng = (g._rng + 0x6d2b79f5) >>> 0);
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rrange(g, a, b) { return a + (b - a) * rng(g); }
+
+// ---------------------------------------------------------------------------
+// Tuning
+// ---------------------------------------------------------------------------
+const TUNE = {
+  scrollSpeed: 150,
+  playMinX: 60, playMaxX: 520, playMinY: 50, playMaxY: 490,
+  accel: 2100, maxSpeed: 360, damping: 7.5,
+  playerR: 12, maxHp: 100, invulnF: 45, fireCd: 5,
+  pbSpeed: 760, pbDmg: 3,
+  dmgBullet: 8, dmgBossBullet: 8, dmgContact: 14, dmgTankRam: 22, dmgBossRam: 34,
+};
+
+// Enemy archetypes: distinct flight + toughness + threat.
+const ENEMY = {
+  drone:  { r: 11, hp: 4,  speed: 230, dmg: TUNE.dmgContact },
+  weaver: { r: 13, hp: 6,  speed: 165, dmg: TUNE.dmgContact },
+  arc:    { r: 13, hp: 6,  speed: 205, dmg: 14 * 1 },
+  tank:   { r: 26, hp: 30, speed: 95,  dmg: TUNE.dmgTankRam },
+  darter: { r: 8,  hp: 2,  speed: 330, dmg: 10 },
+  gunner: { r: 14, hp: 7,  speed: 120, dmg: TUNE.dmgContact, fireCd: 78, bSpeed: 250 },
+};
+const ENEMY_TYPES = ['drone', 'weaver', 'arc', 'tank', 'darter', 'gunner'];
+
+// Five distinct bosses. Monotonic: HP up AND attackRate up.
+// attackRate = bulletsPerCycle / fireInterval.
+const BOSSES = [
+  { id: 'SENTINEL',    pattern: 'aimed-spread',  hp: 70,  bulletsPerCycle: 3,  fireInterval: 72, bSpeed: 175, r: 34 },
+  { id: 'WARDEN',      pattern: 'radial-burst',  hp: 110, bulletsPerCycle: 12, fireInterval: 96, bSpeed: 165, r: 36 },
+  { id: 'HIVE-MIND',   pattern: 'rotating-spiral', hp: 170, bulletsPerCycle: 6, fireInterval: 34, bSpeed: 205, r: 32 },
+  { id: 'DREADNOUGHT', pattern: 'spread-stream', hp: 240, bulletsPerCycle: 7,  fireInterval: 33, bSpeed: 205, r: 40 },
+  { id: 'ANNIHILATOR', pattern: 'radial-aimed',  hp: 285, bulletsPerCycle: 13, fireInterval: 40, bSpeed: 215, r: 38 },
+];
+function bossAttackRate(k) {
+  const b = BOSSES[k - 1];
+  return b.bulletsPerCycle / b.fireInterval;
+}
+
+// ---------------------------------------------------------------------------
+// Sector / wave script (deterministic, scroll/time based — never kill-gated)
+// ---------------------------------------------------------------------------
+function sectorPreFrames(k) { return 540 + k * 96; }            // scroll/time before boss
+function sectorRoster(k) {
+  return [
+    ['drone', 'drone', 'weaver'],
+    ['drone', 'weaver', 'arc', 'gunner'],
+    ['weaver', 'arc', 'gunner', 'tank'],
+    ['drone', 'darter', 'arc', 'gunner', 'tank'],
+    ['darter', 'weaver', 'arc', 'gunner', 'tank', 'drone'],
+  ][k - 1];
+}
+function waveGap(k) { return 86 - k * 7; }                       // denser later
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+function createGame(seed = 1, opts = {}) {
+  const g = {
+    seed: seed >>> 0,
+    _rng: (seed >>> 0) || 1,
+    state: 'title',
+    resumeState: 'play',
+    frame: 0,
+    sector: opts.startSector || 1,
+    startSector: opts.startSector || 1,
+    sectorFrame: 0,
+    scrollX: 0,
+    dist: 0,
+    score: 0,
+    lives: 1,
+    player: null,
+    enemies: [],
+    pbullets: [],
+    ebullets: [],
+    boss: null,
+    bossSpawned: false,
+    sectorClears: 0,
+    events: [],
+    input: { up: 0, down: 0, left: 0, right: 0, fire: 0, pause: 0, mute: 0, confirm: 0 },
+    _prevInput: { pause: 0, mute: 0, confirm: 0 },
+    muted: 0,
+    enemyTypesSeen: {},
+    bossLog: [],
+    stats: { hits: 0, nearmiss: 0, shotsHitEnemies: 0, playerDamaged: 0, minHullPct: 100 },
+    over: false,
+  };
+  return g;
+}
+
+function newPlayer() {
+  return {
+    x: 200, y: H / 2, vx: 0, vy: 0,
+    hp: TUNE.maxHp, maxHp: TUNE.maxHp,
+    invuln: 60, fireCd: 0, alive: true,
+  };
+}
+
+function setInput(g, partial) {
+  for (const k in partial) g.input[k] = partial[k] ? 1 : 0;
+}
+
+function emit(g, type, x, y, size) { g.events.push({ type, x: x | 0, y: y | 0, size: size || 1, f: g.frame }); }
+
+function startSector(g, k) {
+  g.sector = k;
+  g.sectorFrame = 0;
+  g.scrollX = 0;
+  g.enemies.length = 0;
+  g.pbullets.length = 0;
+  g.ebullets.length = 0;
+  g.boss = null;
+  g.bossSpawned = false;
+  if (g.player) { g.player.hp = g.player.maxHp; g.player.invuln = 60; }
+  g.state = 'play';
+  emit(g, 'sectorstart', W / 2, 60, k);
+}
+
+function startGame(g) {
+  g.player = newPlayer();
+  g.score = 0;
+  g.lives = 1;
+  g.sectorClears = 0;
+  startSector(g, g.startSector);
+}
+
+// ---------------------------------------------------------------------------
+// Spawning
+// ---------------------------------------------------------------------------
+function spawnEnemy(g, type, y, extra) {
+  const e = ENEMY[type];
+  const en = {
+    type, x: W + 36, y,
+    vx: -e.speed, vy: 0,
+    hp: e.hp, maxHp: e.hp, r: e.r,
+    t: 0, fireCd: e.fireCd || 0, alive: true,
+    phase: rrange(g, 0, Math.PI * 2), amp: rrange(g, 28, 62),
+    baseY: y, striker: extra && extra.striker ? 1 : 0,
+  };
+  g.enemies.push(en);
+  g.enemyTypesSeen[type] = 1;
+}
+
+function doWaves(g) {
+  if (g.state !== 'play') return;
+  const k = g.sector;
+  const pre = sectorPreFrames(k);
+  const gap = waveGap(k);
+  const f = g.sectorFrame;
+  if (f < 60 || f > pre - 50) return;
+  if ((f - 60) % gap !== 0) return;
+  const w = ((f - 60) / gap) | 0;
+  const roster = sectorRoster(k);
+  const size = 1 + ((k / 2) | 0) + (w % 2);
+  const striker = (w % 4) === 3;
+  for (let i = 0; i < size; i++) {
+    let type = roster[(w + i) % roster.length];
+    let y;
+    if (striker && i === 0) {
+      type = 'drone';
+      y = g.player ? g.player.y : H / 2;
+      spawnEnemy(g, type, y, { striker: 1 });
+    } else {
+      y = 80 + ((w * 53 + i * 121) % (H - 160));
+      spawnEnemy(g, type, y);
+    }
+  }
+}
+
+function spawnBoss(g) {
+  const k = g.sector;
+  const def = BOSSES[k - 1];
+  g.boss = {
+    k, id: def.id, pattern: def.pattern,
+    x: W + 80, y: H / 2, ty: H / 2,
+    hp: def.hp, maxHp: def.hp, r: def.r,
+    t: 0, fireCd: 90, cyc: 0, angle: 0,
+    enterDone: false, alive: true, def,
+  };
+  g.bossSpawned = true;
+  g.state = 'boss';
+  if (!g.bossLog.find((b) => b.k === k)) g.bossLog.push({ k, id: def.id, pattern: def.pattern });
+  emit(g, 'bosswarn', W / 2, H / 2, k);
+}
+
+// ---------------------------------------------------------------------------
+// Bullets
+// ---------------------------------------------------------------------------
+function ebullet(g, x, y, ang, sp) {
+  g.ebullets.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, life: 210, alive: true });
+}
+
+function bossFire(g) {
+  const b = g.boss, p = g.player;
+  if (!b.enterDone) return;
+  b.fireCd--;
+  if (b.fireCd > 0) return;
+  b.fireCd = b.def.fireInterval;
+  b.cyc++;
+  const sp = b.def.bSpeed;
+  const aim = Math.atan2(p.y - b.y, p.x - b.x);
+  switch (b.pattern) {
+    case 'aimed-spread': {
+      for (let i = -1; i <= 1; i++) ebullet(g, b.x, b.y, aim + i * 0.20, sp);
+      break;
+    }
+    case 'radial-burst': {
+      const n = b.def.bulletsPerCycle;
+      for (let i = 0; i < n; i++) ebullet(g, b.x, b.y, (i / n) * Math.PI * 2 + b.cyc * 0.15, sp);
+      break;
+    }
+    case 'rotating-spiral': {
+      const n = b.def.bulletsPerCycle;
+      b.angle += 0.42;
+      for (let i = 0; i < n; i++) ebullet(g, b.x, b.y, b.angle + (i / n) * Math.PI * 2, sp);
+      break;
+    }
+    case 'spread-stream': {
+      for (let i = -1.5; i <= 1.5; i++) ebullet(g, b.x, b.y, aim + i * 0.17, sp);
+      for (let i = -1; i <= 1; i++) ebullet(g, b.x, b.y - 18 + i * 18, Math.PI, sp);
+      break;
+    }
+    case 'radial-aimed': {
+      const n = 9;
+      for (let i = 0; i < n; i++) ebullet(g, b.x, b.y, (i / n) * Math.PI * 2 + b.cyc * 0.22, sp);
+      for (let i = -1.5; i <= 1.5; i++) ebullet(g, b.x, b.y, aim + i * 0.13, sp);
+      break;
+    }
+  }
+  emit(g, 'bossfire', b.x, b.y, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Step
+// ---------------------------------------------------------------------------
+function edge(g, key) {
+  const now = g.input[key], was = g._prevInput[key];
+  g._prevInput[key] = now;
+  return now && !was;
+}
+
+function step(g) {
+  g.frame++;
+  g.events.length = 0;
+
+  // global state transitions on edges
+  if (edge(g, 'mute')) g.muted ^= 1;
+  if (g.state === 'title') {
+    if (edge(g, 'confirm')) { startGame(g); }
+    g.frame; // title idles deterministically
+    return;
+  }
+  if (g.state === 'victory' || g.state === 'defeat') {
+    if (edge(g, 'confirm')) { g.state = 'title'; g.over = false; }
+    return;
+  }
+  if (g.state === 'pause') {
+    if (edge(g, 'pause') || edge(g, 'confirm')) g.state = g.resumeState;
+    return;
+  }
+  if (edge(g, 'pause')) { g.resumeState = g.state; g.state = 'pause'; return; }
+
+  const playing = (g.state === 'play' || g.state === 'boss');
+  if (!playing) return;
+
+  const p = g.player;
+
+  // ---- player movement (slight inertia, Asteroids lineage) ----
+  let ax = 0, ay = 0;
+  if (g.input.left) ax -= 1;
+  if (g.input.right) ax += 1;
+  if (g.input.up) ay -= 1;
+  if (g.input.down) ay += 1;
+  p.vx += ax * TUNE.accel * DT;
+  p.vy += ay * TUNE.accel * DT;
+  const dmp = Math.max(0, 1 - TUNE.damping * DT);
+  if (ax === 0) p.vx *= dmp;
+  if (ay === 0) p.vy *= dmp;
+  const sp2 = Math.hypot(p.vx, p.vy);
+  if (sp2 > TUNE.maxSpeed) { p.vx = p.vx / sp2 * TUNE.maxSpeed; p.vy = p.vy / sp2 * TUNE.maxSpeed; }
+  p.x += p.vx * DT; p.y += p.vy * DT;
+  if (p.x < TUNE.playMinX) { p.x = TUNE.playMinX; p.vx = 0; }
+  if (p.x > TUNE.playMaxX) { p.x = TUNE.playMaxX; p.vx = 0; }
+  if (p.y < TUNE.playMinY) { p.y = TUNE.playMinY; p.vy = 0; }
+  if (p.y > TUNE.playMaxY) { p.y = TUNE.playMaxY; p.vy = 0; }
+  if (Math.abs(p.vx) + Math.abs(p.vy) > 40) emit(g, 'thrust', p.x, p.y, 1);
+
+  // ---- fire ----
+  if (p.fireCd > 0) p.fireCd--;
+  if (g.input.fire && p.fireCd <= 0) {
+    p.fireCd = TUNE.fireCd;
+    g.pbullets.push({ x: p.x + 16, y: p.y, vx: TUNE.pbSpeed, vy: 0, alive: true });
+    emit(g, 'shot', p.x + 16, p.y, 1);
+  }
+
+  // ---- scroll / progression ----
+  if (g.state === 'play') {
+    g.scrollX += TUNE.scrollSpeed * DT;
+    g.sectorFrame++;
+    g.dist += TUNE.scrollSpeed * DT;
+    doWaves(g);
+    if (g.sectorFrame >= sectorPreFrames(g.sector) && !g.bossSpawned) spawnBoss(g);
+  } else {
+    g.dist += 1; // strictly monotonic during boss too (no scroll backward)
+  }
+
+  if (p.invuln > 0) p.invuln--;
+
+  // ---- enemies ----
+  for (const e of g.enemies) {
+    if (!e.alive) continue;
+    e.t++;
+    const ed = ENEMY[e.type];
+    switch (e.type) {
+      case 'drone':
+        e.x += e.vx * DT;
+        if (e.striker && g.player) e.y += Math.sign((p.y - e.y)) * 60 * DT;
+        break;
+      case 'weaver':
+        e.x += e.vx * DT;
+        e.y = e.baseY + Math.sin(e.t * 0.06 + e.phase) * e.amp;
+        break;
+      case 'arc': {
+        e.x += e.vx * DT;
+        const dive = Math.sin(Math.min(Math.PI, e.t * 0.022));
+        e.y = e.baseY + dive * 150 * (e.phase > Math.PI ? -1 : 1);
+        break;
+      }
+      case 'tank':
+        e.x += e.vx * DT;
+        e.y += Math.sin(e.t * 0.02) * 14 * DT;
+        break;
+      case 'darter':
+        e.x += e.vx * DT;
+        e.y += Math.sin(e.t * 0.33 + e.phase) * 220 * DT + (rng(g) - 0.5) * 3;
+        break;
+      case 'gunner': {
+        e.x += e.vx * DT * (e.x > W - 240 ? 1 : 0.35);
+        e.y += Math.sin(e.t * 0.03) * 30 * DT;
+        e.fireCd--;
+        if (e.fireCd <= 0 && e.x < W - 60 && g.player) {
+          e.fireCd = ed.fireCd;
+          const a = Math.atan2(p.y - e.y, p.x - e.x);
+          ebullet(g, e.x, e.y, a, ed.bSpeed);
+          emit(g, 'efire', e.x, e.y, 1);
+        }
+        break;
+      }
+    }
+    if (e.y < 30) { e.y = 30; } if (e.y > H - 30) { e.y = H - 30; }
+    if (e.x < -50) e.alive = false;
+  }
+
+  // ---- boss ----
+  if (g.boss && g.boss.alive) {
+    const b = g.boss;
+    b.t++;
+    if (!b.enterDone) {
+      b.x += (W - 190 - b.x) * 0.045;
+      if (b.x <= W - 188) { b.x = W - 190; b.enterDone = true; }
+    } else {
+      b.ty = H / 2 + Math.sin(b.t * 0.018) * 150;
+      b.y += (b.ty - b.y) * 0.05;
+      b.x = W - 190 + Math.sin(b.t * 0.012) * 28;
+    }
+    bossFire(g);
+  }
+
+  // ---- player bullets ----
+  for (const pb of g.pbullets) {
+    if (!pb.alive) continue;
+    pb.x += pb.vx * DT;
+    if (pb.x > W + 20) { pb.alive = false; continue; }
+    for (const e of g.enemies) {
+      if (!e.alive) continue;
+      if (Math.hypot(pb.x - e.x, pb.y - e.y) < e.r + 4) {
+        pb.alive = false;
+        e.hp -= TUNE.pbDmg;
+        g.stats.shotsHitEnemies++;
+        emit(g, 'spark', pb.x, pb.y, 1);
+        if (e.hp <= 0) {
+          e.alive = false;
+          g.score += 25;
+          emit(g, 'explosion', e.x, e.y, e.r);
+        }
+        break;
+      }
+    }
+    if (!pb.alive) continue;
+    const b = g.boss;
+    if (b && b.alive && b.enterDone && Math.hypot(pb.x - b.x, pb.y - b.y) < b.r + 4) {
+      pb.alive = false;
+      b.hp -= TUNE.pbDmg;
+      emit(g, 'bosshit', pb.x, pb.y, 1);
+      if (b.hp <= 0) {
+        b.alive = false;
+        g.score += 500;
+        emit(g, 'bossdeath', b.x, b.y, b.r);
+      }
+    }
+  }
+
+  // ---- enemy bullets ----
+  for (const eb of g.ebullets) {
+    if (!eb.alive) continue;
+    eb.x += eb.vx * DT; eb.y += eb.vy * DT;
+    eb.life--;
+    if (eb.life <= 0 || eb.x < -30 || eb.x > W + 30 || eb.y < -30 || eb.y > H + 30) { eb.alive = false; continue; }
+    const d = Math.hypot(eb.x - p.x, eb.y - p.y);
+    if (d < TUNE.playerR + 4) {
+      eb.alive = false;
+      hurt(g, eb.isBossKind ? TUNE.dmgBossBullet : TUNE.dmgBossBullet);
+    } else if (d < TUNE.playerR + 22 && p.invuln <= 0) {
+      g.stats.nearmiss++;
+    }
+  }
+
+  // ---- contact damage ----
+  for (const e of g.enemies) {
+    if (!e.alive) continue;
+    if (Math.hypot(e.x - p.x, e.y - p.y) < e.r + TUNE.playerR) {
+      const dmg = e.type === 'tank' ? TUNE.dmgTankRam : ENEMY[e.type].dmg;
+      hurt(g, dmg);
+      e.hp -= TUNE.pbDmg * 2;
+      if (e.hp <= 0) { e.alive = false; emit(g, 'explosion', e.x, e.y, e.r); }
+    }
+  }
+  if (g.boss && g.boss.alive && g.boss.enterDone) {
+    const b = g.boss;
+    if (Math.hypot(b.x - p.x, b.y - p.y) < b.r + TUNE.playerR) hurt(g, TUNE.dmgBossRam);
+  }
+
+  // ---- compaction ----
+  g.enemies = g.enemies.filter((e) => e.alive);
+  g.pbullets = g.pbullets.filter((b) => b.alive);
+  g.ebullets = g.ebullets.filter((b) => b.alive);
+
+  // ---- hull tracking ----
+  const pct = (p.hp / p.maxHp) * 100;
+  if (pct < g.stats.minHullPct) g.stats.minHullPct = pct;
+
+  // ---- death ----
+  if (p.hp <= 0 && p.alive) {
+    p.alive = false;
+    emit(g, 'explosion', p.x, p.y, 30);
+    g.lives--;
+    if (g.lives <= 0) { g.state = 'defeat'; g.over = true; emit(g, 'defeat', W / 2, H / 2, 1); return; }
+    p.hp = p.maxHp; p.alive = true; p.invuln = 90; p.x = 200; p.y = H / 2; p.vx = 0; p.vy = 0;
+  }
+
+  // ---- sector complete ----
+  if (g.bossSpawned && g.boss && !g.boss.alive) {
+    g.sectorClears++;
+    emit(g, 'sectorclear', W / 2, H / 2, g.sector);
+    if (g.sector >= 5) { g.state = 'victory'; g.over = true; emit(g, 'victory', W / 2, H / 2, 1); return; }
+    startSector(g, g.sector + 1);
+  }
+}
+
+function hurt(g, dmg) {
+  const p = g.player;
+  if (p.invuln > 0 || !p.alive) return;
+  p.hp -= dmg;
+  p.invuln = TUNE.invulnF;
+  g.stats.hits++;
+  g.stats.playerDamaged++;
+  emit(g, 'hit', p.x, p.y, dmg);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic checksum
+// ---------------------------------------------------------------------------
+function checksum(g) {
+  let h = 2166136261 >>> 0;
+  const mix = (v) => { h ^= (v | 0); h = Math.imul(h, 16777619) >>> 0; };
+  mix(g.frame); mix(g.sector); mix(Math.round(g.scrollX));
+  mix(Math.round(g.dist)); mix(g.score); mix(g.lives);
+  mix(g.state.length * 7 + g.state.charCodeAt(0));
+  if (g.player) { mix(Math.round(g.player.x * 8)); mix(Math.round(g.player.y * 8)); mix(Math.round(g.player.hp)); mix(g.player.invuln); }
+  mix(g.enemies.length); mix(g.pbullets.length); mix(g.ebullets.length);
+  if (g.boss) { mix(Math.round(g.boss.x)); mix(Math.round(g.boss.y)); mix(g.boss.hp); mix(g.boss.cyc); }
+  for (const e of g.enemies) { mix(Math.round(e.x)); mix(Math.round(e.y)); mix(e.hp); }
+  for (const b of g.ebullets) { mix(Math.round(b.x)); mix(Math.round(b.y)); }
+  return h >>> 0;
+}
+
+// VOID LANCE v1 — presentation-only vector renderer.
+// STROKE/LINE PRIMITIVES ONLY. Single hue (phosphor green) on black.
+// No fillRect, no fillText, no fill(), no drawImage, no gradients-as-fill.
+// Reads engine state + g.events (presentation cue buffer); never writes back.
+
+const HUE = '#33ff66';
+const TWO_PI = Math.PI * 2;
+
+// Deterministic starfield (presentation only).
+function makeStars() {
+  let s = 0x9e3779b9 >>> 0;
+  const r = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; };
+  const a = [];
+  for (let i = 0; i < 70; i++) a.push({ x: r() * 960, y: r() * 540, sp: 20 + r() * 90, b: 0.2 + r() * 0.6 });
+  return a;
+}
+
+function createFx() {
+  return { particles: [], shake: 0, flash: 0, vignette: 0, stars: makeStars(), banner: null, t: 0, _seen: -1 };
+}
+
+function spawnBurst(fx, x, y, n, spd, life) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * TWO_PI + (i * 2.39996);
+    const v = spd * (0.4 + ((i * 97) % 100) / 100 * 0.6);
+    fx.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life, max: life, kind: 'shard' });
+  }
+}
+
+function updateFx(fx, g, dt = 1 / 60) {
+  fx.t += dt;
+  // drain presentation cues
+  for (const ev of g.events) {
+    if (ev.type === 'shot') fx.particles.push({ x: ev.x, y: ev.y, vx: 60, vy: 0, life: 5, max: 5, kind: 'muzzle' });
+    else if (ev.type === 'spark') spawnBurst(fx, ev.x, ev.y, 4, 90, 9);
+    else if (ev.type === 'bosshit') spawnBurst(fx, ev.x, ev.y, 5, 110, 11);
+    else if (ev.type === 'explosion') { spawnBurst(fx, ev.x, ev.y, 14, 150, 26); fx.shake = Math.max(fx.shake, ev.size > 20 ? 9 : 4); fx.flash = Math.min(1, fx.flash + 0.25); }
+    else if (ev.type === 'hit') { fx.shake = Math.max(fx.shake, 7); fx.vignette = 1; fx.flash = Math.min(1, fx.flash + 0.3); }
+    else if (ev.type === 'bossdeath') { spawnBurst(fx, ev.x, ev.y, 40, 230, 52); fx.shake = 16; fx.flash = 1; }
+    else if (ev.type === 'bosswarn') fx.banner = { text: 'WARNING', t: 90 };
+    else if (ev.type === 'sectorstart') fx.banner = { text: 'SECTOR ' + ev.size, t: 90 };
+    else if (ev.type === 'sectorclear') fx.banner = { text: 'SECTOR CLEAR', t: 100 };
+  }
+  for (const p of fx.particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.96; p.vy *= 0.96; p.life--;
+  }
+  fx.particles = fx.particles.filter((p) => p.life > 0);
+  if (fx.particles.length > 600) fx.particles.splice(0, fx.particles.length - 600);
+  fx.shake *= 0.86; fx.flash *= 0.85; fx.vignette *= 0.92;
+  if (fx.banner) { fx.banner.t--; if (fx.banner.t <= 0) fx.banner = null; }
+  const moving = (g.state === 'play' || g.state === 'boss');
+  for (const st of fx.stars) { if (moving) st.x -= st.sp * dt; if (st.x < 0) { st.x += 960; } }
+}
+
+// --- minimal vector stroke font (segments in a 0..1 box) ---
+const F = {
+  A: [[0,1,.5,0],[.5,0,1,1],[.2,.6,.8,.6]], B: [[0,0,0,1],[0,0,.8,.2],[.8,.2,0,.5],[0,.5,.9,.75],[.9,.75,0,1]],
+  C: [[1,.15,.5,0],[.5,0,0,.3],[0,.3,0,.7],[0,.7,.5,1],[.5,1,1,.85]], D: [[0,0,0,1],[0,0,.7,.25],[.7,.25,.7,.75],[.7,.75,0,1]],
+  E: [[1,0,0,0],[0,0,0,1],[0,1,1,1],[0,.5,.7,.5]], F: [[1,0,0,0],[0,0,0,1],[0,.5,.7,.5]],
+  G: [[1,.15,.4,0],[.4,0,0,.4],[0,.4,0,.7],[0,.7,.5,1],[.5,1,1,.8],[1,.8,1,.55],[1,.55,.6,.55]],
+  H: [[0,0,0,1],[1,0,1,1],[0,.5,1,.5]], I: [[.5,0,.5,1],[.2,0,.8,0],[.2,1,.8,1]],
+  J: [[1,0,1,.8],[1,.8,.5,1],[.5,1,0,.75]], K: [[0,0,0,1],[1,0,0,.5],[0,.5,1,1]],
+  L: [[0,0,0,1],[0,1,1,1]], M: [[0,1,0,0],[0,0,.5,.5],[.5,.5,1,0],[1,0,1,1]],
+  N: [[0,1,0,0],[0,0,1,1],[1,1,1,0]], O: [[.5,0,0,.35],[0,.35,0,.65],[0,.65,.5,1],[.5,1,1,.65],[1,.65,1,.35],[1,.35,.5,0]],
+  P: [[0,1,0,0],[0,0,.9,.2],[.9,.2,0,.5]], Q: [[.5,0,0,.35],[0,.35,0,.65],[0,.65,.5,1],[.5,1,1,.65],[1,.65,1,.35],[1,.35,.5,0],[.6,.7,1,1]],
+  R: [[0,1,0,0],[0,0,.9,.2],[.9,.2,0,.5],[0,.5,1,1]], S: [[1,.15,.4,0],[.4,0,0,.3],[0,.3,1,.7],[1,.7,.6,1],[.6,1,0,.85]],
+  T: [[0,0,1,0],[.5,0,.5,1]], U: [[0,0,0,.7],[0,.7,.5,1],[.5,1,1,.7],[1,.7,1,0]],
+  V: [[0,0,.5,1],[.5,1,1,0]], W: [[0,0,.25,1],[.25,1,.5,.4],[.5,.4,.75,1],[.75,1,1,0]],
+  X: [[0,0,1,1],[1,0,0,1]], Y: [[0,0,.5,.5],[1,0,.5,.5],[.5,.5,.5,1]], Z: [[0,0,1,0],[1,0,0,1],[0,1,1,1]],
+  0:[[.5,0,0,.35],[0,.35,0,.65],[0,.65,.5,1],[.5,1,1,.65],[1,.65,1,.35],[1,.35,.5,0],[0,1,1,0]],
+  1:[[.3,.2,.5,0],[.5,0,.5,1],[.2,1,.8,1]], 2:[[0,.2,.5,0],[.5,0,1,.3],[1,.3,0,1],[0,1,1,1]],
+  3:[[0,0,1,0],[1,0,.4,.45],[.4,.45,1,.7],[1,.7,.5,1],[.5,1,0,.8]], 4:[[.7,1,.7,0],[.7,0,0,.7],[0,.7,1,.7]],
+  5:[[1,0,0,0],[0,0,0,.45],[0,.45,.8,.5],[.8,.5,1,.75],[1,.75,.5,1],[.5,1,0,.85]],
+  6:[[.9,.1,.4,0],[.4,0,0,.5],[0,.5,0,.8],[0,.8,.5,1],[.5,1,1,.75],[1,.75,.5,.55],[.5,.55,0,.7]],
+  7:[[0,0,1,0],[1,0,.4,1]], 8:[[.5,0,0,.25],[0,.25,.5,.5],[.5,.5,1,.25],[1,.25,.5,0],[.5,.5,0,.75],[0,.75,.5,1],[.5,1,1,.75],[1,.75,.5,.5]],
+  9:[[1,.5,.5,.45],[.5,.45,0,.25],[0,.25,.5,0],[.5,0,1,.2],[1,.2,1,.6],[1,.6,.4,1]],
+  '/':[[1,0,0,1]], ':':[[.5,.25,.5,.35],[.5,.65,.5,.75]], '-':[[.1,.5,.9,.5]], '.':[[.4,.9,.6,.9]], '%':[[0,0,1,1],[.1,.15,.25,.15],[.75,.85,.9,.85]], ' ':[],
+};
+function strokeText(ctx, str, x, y, s) {
+  str = String(str).toUpperCase();
+  const cw = s * 0.72;
+  for (let i = 0; i < str.length; i++) {
+    const segs = F[str[i]] || F[' '];
+    for (const seg of segs) {
+      ctx.beginPath();
+      ctx.moveTo(x + i * cw + seg[0] * s * 0.6, y + seg[1] * s);
+      ctx.lineTo(x + i * cw + seg[2] * s * 0.6, y + seg[3] * s);
+      ctx.stroke();
+    }
+  }
+}
+
+function poly(ctx, pts, cx, cy, rot) {
+  rot = rot || 0;
+  const c = Math.cos(rot), sn = Math.sin(rot);
+  ctx.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    const px = pts[i][0], py = pts[i][1];
+    const X = cx + px * c - py * sn, Y = cy + px * sn + py * c;
+    if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+}
+
+// distinct wireframe vertex geometry per archetype
+const SHAPES = {
+  drone: [[-10,0],[8,-7],[12,0],[8,7]],
+  weaver: [[-12,0],[-2,-9],[12,0],[-2,9]],
+  arc: [[-12,-8],[14,0],[-12,8],[-4,0]],
+  tank: [[-22,-14],[18,-18],[26,0],[18,18],[-22,14],[-14,0]],
+  darter: [[-9,0],[9,-5],[6,0],[9,5]],
+  gunner: [[-14,-10],[10,-10],[16,0],[10,10],[-14,10],[-8,0]],
+};
+const BOSS_SHAPES = {
+  SENTINEL: [[-34,-30],[40,-12],[52,0],[40,12],[-34,30],[-18,0]],
+  WARDEN: null, // ring drawn with arcs
+  'HIVE-MIND': null, // pulsing orb arcs
+  DREADNOUGHT: [[-40,-34],[-10,-34],[-10,-20],[40,-20],[40,20],[-10,20],[-10,34],[-40,34]],
+  ANNIHILATOR: [[-38,0],[-14,-14],[-10,-38],[6,-14],[34,-22],[16,0],[34,22],[6,14],[-10,38],[-14,14]],
+};
+
+function glowStroke(ctx, fn) {
+  ctx.save();
+  ctx.globalAlpha = 0.18; ctx.lineWidth = 5; fn();
+  ctx.restore();
+  ctx.lineWidth = 1.4; fn();
+}
+
+function draw(ctx, fx, g, W = 960, H = 540) {
+  ctx.save();
+  ctx.strokeStyle = HUE;
+  ctx.lineWidth = 1.4;
+  const sh = fx.shake;
+  if (sh > 0.3) ctx.translate((((fx.t * 130) % 2) - 1) * sh, (((fx.t * 91) % 2) - 1) * sh);
+
+  // starfield (short strokes, varied brightness — single hue)
+  for (const st of fx.stars) {
+    ctx.globalAlpha = st.b;
+    ctx.beginPath(); ctx.moveTo(st.x, st.y); ctx.lineTo(st.x + 2.2, st.y); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  if (g.state === 'title') {
+    glowStroke(ctx, () => strokeText(ctx, 'VOID LANCE', W / 2 - 168, 150, 42));
+    strokeText(ctx, 'VECTOR MK-I', W / 2 - 96, 210, 18);
+    strokeText(ctx, 'ARROWS / WASD  MOVE', W / 2 - 150, 300, 16);
+    strokeText(ctx, 'SPACE  FIRE   P  PAUSE   M  MUTE', W / 2 - 250, 330, 16);
+    strokeText(ctx, 'PRESS ENTER TO LAUNCH', 320 + Math.sin(fx.t * 3) * 0, 410, 20);
+    poly(ctx, [[-22,0],[16,-12],[24,0],[16,12]], W / 2, 480, Math.sin(fx.t) * 0.1);
+    ctx.restore();
+    return;
+  }
+  if (g.state === 'victory' || g.state === 'defeat') {
+    const t = g.state === 'victory' ? 'VICTORY' : 'SHIP DESTROYED';
+    glowStroke(ctx, () => strokeText(ctx, t, W / 2 - t.length * 16, 200, 44));
+    strokeText(ctx, 'SCORE ' + g.score, W / 2 - 80, 280, 22);
+    strokeText(ctx, 'PRESS ENTER', W / 2 - 80, 360, 18);
+    for (const p of fx.particles) { ctx.globalAlpha = p.life / p.max; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.02, p.y - p.vy * 0.02); ctx.stroke(); }
+    ctx.restore();
+    return;
+  }
+
+  // ---- playfield ----
+  const p = g.player;
+  // player ship (wireframe), blink when invulnerable
+  if (p && p.alive && !(p.invuln > 0 && (g.frame >> 2) & 1)) {
+    glowStroke(ctx, () => poly(ctx, [[-13,-9],[15,0],[-13,9],[-6,0]], p.x, p.y));
+    // engine flicker
+    ctx.globalAlpha = 0.5 + ((g.frame % 3) * 0.16);
+    ctx.beginPath(); ctx.moveTo(p.x - 13, p.y); ctx.lineTo(p.x - 24 - (g.frame % 4), p.y); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  for (const e of g.enemies) {
+    const s = SHAPES[e.type] || SHAPES.drone;
+    ctx.globalAlpha = 1;
+    poly(ctx, s, e.x, e.y, e.type === 'darter' ? e.t * 0.2 : 0);
+    if (e.type === 'gunner') { ctx.beginPath(); ctx.arc(e.x, e.y, 4, 0, TWO_PI); ctx.stroke(); }
+  }
+
+  const b = g.boss;
+  if (b && b.alive) {
+    const bs = BOSS_SHAPES[b.id];
+    if (bs) {
+      glowStroke(ctx, () => poly(ctx, bs, b.x, b.y, b.id === 'ANNIHILATOR' ? b.t * 0.03 : 0));
+    } else if (b.id === 'WARDEN') {
+      glowStroke(ctx, () => { ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TWO_PI); ctx.stroke(); });
+      for (let i = 0; i < 8; i++) { const a = b.t * 0.04 + i / 8 * TWO_PI; ctx.beginPath(); ctx.moveTo(b.x + Math.cos(a) * 14, b.y + Math.sin(a) * 14); ctx.lineTo(b.x + Math.cos(a) * b.r, b.y + Math.sin(a) * b.r); ctx.stroke(); }
+    } else { // HIVE-MIND pulsing orb
+      const pr = b.r + Math.sin(b.t * 0.15) * 6;
+      glowStroke(ctx, () => { ctx.beginPath(); ctx.arc(b.x, b.y, pr, 0, TWO_PI); ctx.stroke(); });
+      ctx.beginPath(); ctx.arc(b.x, b.y, pr * 0.55, 0, TWO_PI); ctx.stroke();
+    }
+  }
+
+  ctx.globalAlpha = 1;
+  for (const pb of g.pbullets) { ctx.beginPath(); ctx.moveTo(pb.x, pb.y); ctx.lineTo(pb.x + 8, pb.y); ctx.stroke(); }
+  for (const eb of g.ebullets) { ctx.beginPath(); ctx.arc(eb.x, eb.y, 2.4, 0, TWO_PI); ctx.stroke(); }
+
+  for (const pt of fx.particles) {
+    ctx.globalAlpha = Math.max(0, pt.life / pt.max);
+    ctx.beginPath(); ctx.moveTo(pt.x, pt.y); ctx.lineTo(pt.x - pt.vx * 0.03, pt.y - pt.vy * 0.03); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // damage vignette (stroked frame, intensity = vignette)
+  if (fx.vignette > 0.05) {
+    ctx.save(); ctx.globalAlpha = fx.vignette * 0.7; ctx.lineWidth = 10;
+    ctx.beginPath(); ctx.moveTo(2, 2); ctx.lineTo(W - 2, 2); ctx.lineTo(W - 2, H - 2); ctx.lineTo(2, H - 2); ctx.closePath(); ctx.stroke();
+    ctx.restore();
+  }
+  if (fx.flash > 0.05) {
+    ctx.save(); ctx.globalAlpha = Math.min(0.5, fx.flash); ctx.lineWidth = 60;
+    ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke(); ctx.restore();
+  }
+
+  // ---- HUD ----
+  ctx.globalAlpha = 1; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(20, 22); ctx.lineTo(220, 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(20, 22); ctx.lineTo(20 + 200 * Math.max(0, p ? p.hp / p.maxHp : 0), 22); ctx.lineTo(20 + 200 * Math.max(0, p ? p.hp / p.maxHp : 0), 30); ctx.lineTo(20, 30); ctx.closePath(); ctx.stroke();
+  strokeText(ctx, 'HULL', 20, 34, 12);
+  strokeText(ctx, 'SCORE ' + g.score, 360, 22, 14);
+  strokeText(ctx, 'SECTOR ' + g.sector + '/5', 640, 22, 14);
+  strokeText(ctx, 'SHIPS ' + g.lives, 820, 22, 14);
+
+  if (b && b.alive) {
+    strokeText(ctx, b.id, W / 2 - b.id.length * 7, H - 44, 14);
+    ctx.beginPath(); ctx.moveTo(W / 2 - 200, H - 24); ctx.lineTo(W / 2 + 200, H - 24); ctx.stroke();
+    const w = 400 * Math.max(0, b.hp / b.maxHp);
+    ctx.beginPath(); ctx.moveTo(W / 2 - 200, H - 24); ctx.lineTo(W / 2 - 200 + w, H - 24); ctx.lineTo(W / 2 - 200 + w, H - 16); ctx.lineTo(W / 2 - 200, H - 16); ctx.closePath(); ctx.stroke();
+  } else if (g.state === 'play') {
+    const prog = Math.min(1, g.sectorFrame / (540 + g.sector * 96));
+    ctx.beginPath(); ctx.moveTo(W / 2 - 180, H - 20); ctx.lineTo(W / 2 - 180 + 360 * prog, H - 20); ctx.stroke();
+  }
+
+  if (fx.banner) {
+    const bt = fx.banner.text;
+    glowStroke(ctx, () => strokeText(ctx, bt, W / 2 - bt.length * 11, H / 2 - 40, 30));
+  }
+  if (g.state === 'pause') {
+    strokeText(ctx, 'PAUSED', W / 2 - 60, H / 2, 28);
+  }
+  ctx.restore();
+}
+
+// VOID LANCE v1 — presentation-only procedural audio.
+// Era: minimal bleepy square/triangle + classic noise thruster.
+// Works with a real AudioContext (browser) or a mock (headless assertion).
+// No asset files, no DOM. Engine never reads this.
+
+const SCALE = [0, 3, 5, 7, 10, 12, 15]; // minor pentatonic-ish, 70s arcade flavour
+// -1 = rest. Menu gets the recognisable melodic motif; in-game is a SPARSE
+// pulse (mostly rests) that only fills in during a boss fight (PRD §2).
+const MENU_MOTIF = [0, -1, 2, 4, 3, -1, 2, 0, 1, -1, 4, 6, 4, 2, 0, -1,
+                    7, -1, 6, 4, 3, -1, 2, 0, 4, -1, 2, 1, 0, -1, -1, -1];
+const GAME_PULSE = [0, -1, -1, -1, -1, -1, -1, -1, 2, -1, -1, -1, -1, -1, -1, -1];
+const BOSS_PULSE = [0, -1, 3, -1, 4, -1, 3, 2, 0, -1, 3, 4, 5, -1, 4, 2];
+
+function midi(semi) { return 220 * Math.pow(2, semi / 12); }
+
+function createAudio(AC) {
+  const ctx = new AC();
+  const master = ctx.createGain();
+  master.gain.value = 0.0;
+  master.connect(ctx.destination);
+
+  // music voices
+  const lead = ctx.createOscillator(); lead.type = 'square';
+  const leadGain = ctx.createGain(); leadGain.gain.value = 0.0;
+  lead.connect(leadGain); leadGain.connect(master); lead.frequency.value = 440;
+
+  const bass = ctx.createOscillator(); bass.type = 'triangle';
+  const bassGain = ctx.createGain(); bassGain.gain.value = 0.0;
+  bass.connect(bassGain); bassGain.connect(master); bass.frequency.value = 110;
+
+  // thruster: filtered noise
+  const noiseBuf = ctx.createBuffer(1, 4096, 44100);
+  const nd = noiseBuf.getChannelData(0);
+  let seed = 1234567;
+  for (let i = 0; i < nd.length; i++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; nd[i] = (seed / 0x3fffffff) - 1; }
+  const thruster = ctx.createBufferSource(); thruster.buffer = noiseBuf; thruster.loop = true;
+  const thrFilter = ctx.createBiquadFilter(); thrFilter.type = 'lowpass'; thrFilter.frequency.value = 700;
+  const thrGain = ctx.createGain(); thrGain.gain.value = 0.0;
+  thruster.connect(thrFilter); thrFilter.connect(thrGain); thrGain.connect(master);
+
+  try { lead.start(); bass.start(); thruster.start(); } catch (e) { /* mock */ }
+
+  const A = {
+    ctx, master, muted: false, started: false,
+    _beat: 0, _acc: 0, _state: 'title', _intensity: 0, sfxCount: 0,
+    nodeCount: () => (ctx._nodes ? ctx._nodes.length : 7),
+  };
+
+  const VOL = 0.30;
+  A.start = function () { A.started = true; if (master.gain.setTargetAtTime) master.gain.setTargetAtTime(VOL, ctx.currentTime, 0.1); else master.gain.value = VOL; };
+  A.setMuted = function (m) { A.muted = !!m; const v = A.muted ? 0 : VOL; if (master.gain.setTargetAtTime) master.gain.setTargetAtTime(v, ctx.currentTime, 0.05); else master.gain.value = v; };
+
+  function blip(freq, dur, type, vol) {
+    const o = ctx.createOscillator(); o.type = type || 'square';
+    const gn = ctx.createGain();
+    o.frequency.value = freq; gn.gain.value = (vol || 0.25);
+    o.connect(gn); gn.connect(master);
+    const now = ctx.currentTime;
+    if (gn.gain.exponentialRampToValueAtTime) {
+      try { gn.gain.setValueAtTime(vol || 0.25, now); gn.gain.exponentialRampToValueAtTime(0.0001, now + dur); } catch (e) {}
+    }
+    try { o.start(now); o.stop(now + dur); } catch (e) {}
+    A.sfxCount++;
+  }
+  A.blip = blip;
+
+  A.event = function (type) {
+    if (type === 'shot') blip(820, 0.035, 'square', 0.055);
+    else if (type === 'spark') blip(1320, 0.03, 'square', 0.05);
+    else if (type === 'explosion') blip(140, 0.18, 'sawtooth', 0.3);
+    else if (type === 'bosshit') blip(330, 0.05, 'square', 0.14);
+    else if (type === 'hit') blip(90, 0.22, 'sawtooth', 0.35);
+    else if (type === 'bossdeath') { blip(70, 0.6, 'sawtooth', 0.4); blip(180, 0.5, 'square', 0.25); }
+    else if (type === 'sectorclear') { blip(660, 0.1, 'square', 0.2); blip(880, 0.12, 'square', 0.2); }
+    else if (type === 'bosswarn') blip(220, 0.3, 'sawtooth', 0.3);
+    else if (type === 'sectorstart') blip(550, 0.12, 'triangle', 0.2);
+  };
+
+  // Called each presentation frame. Menu = melodic motif; in-game = sparse
+  // pulse that only fills in / speeds up during a boss fight.
+  A.update = function (g, fx, dt) {
+    dt = dt || 1 / 60;
+    for (const ev of g.events) A.event(ev.type);
+    A._state = g.state;
+    const boss = g.state === 'boss';
+    A._intensity += ((boss ? 1 : 0) - A._intensity) * 0.04;
+    const inten = A._intensity;
+    const inGame = (g.state === 'play' || g.state === 'boss');
+    // slow, calm base; boss tightens it
+    const tempo = inGame ? (0.32 - inten * 0.13) : 0.34;
+    A._acc += dt;
+    const setG = (node, v) => { if (node.gain.setTargetAtTime) node.gain.setTargetAtTime(v, ctx.currentTime, 0.04); else node.gain.value = v; };
+    const setF = (node, v, tc) => { if (node.frequency.setTargetAtTime) node.frequency.setTargetAtTime(v, ctx.currentTime, tc); else node.frequency.value = v; };
+    if (A._acc >= tempo) {
+      A._acc -= tempo;
+      A._beat++;
+      const phrase = inGame ? (inten > 0.45 ? BOSS_PULSE : GAME_PULSE) : MENU_MOTIF;
+      const note = phrase[A._beat % phrase.length];
+      // LEAD: silent on rests (clean gaps, not a held drone)
+      if (note < 0 || A.muted) {
+        setG(leadGain, 0);
+      } else {
+        const oct = inGame ? 12 : 7;
+        setF(lead, midi(SCALE[note % SCALE.length] + oct), 0.008);
+        const lv = inGame ? (0.04 + inten * 0.05) : 0.12;
+        setG(leadGain, lv);
+      }
+      // BASS: a soft heartbeat pulse — every 4 beats calm, every 2 at a boss
+      const pulseEvery = inGame ? (inten > 0.45 ? 2 : 4) : 4;
+      const onPulse = (A._beat % pulseEvery) === 0;
+      const root = inGame ? -12 : -10;
+      setF(bass, midi(SCALE[(A._beat >> 1) % 3] + root), 0.03);
+      setG(bassGain, A.muted ? 0 : (onPulse ? (0.07 + inten * 0.05) : 0.012));
+    }
+    // thruster responds to movement (quieter than before)
+    const moving = g.player && (Math.abs(g.player.vx) + Math.abs(g.player.vy)) > 40;
+    setG(thrGain, A.muted ? 0 : (moving ? 0.12 : 0.0));
+  };
+
+  A._voices = { lead, bass, thruster, leadGain, bassGain, thrGain, thrFilter };
+  return A;
+}
+
+
+(function(){
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const g = createGame(1);
+  const fx = createFx();
+  let audioObj = null;
+
+  const KEY = {
+    ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
+    KeyW:'up', KeyS:'down', KeyA:'left', KeyD:'right',
+    Space:'fire', KeyJ:'fire', KeyP:'pause', Escape:'pause', KeyM:'mute', Enter:'confirm'
+  };
+  const held = {};
+  function apply(){ setInput(g, {
+    up:held.up, down:held.down, left:held.left, right:held.right,
+    fire:held.fire, pause:held.pause, mute:held.mute, confirm:held.confirm }); }
+
+  addEventListener('keydown', (e)=>{
+    const a = KEY[e.code]; if(!a) return; e.preventDefault();
+    held[a] = 1; apply();
+    if(!audioObj){ try{ audioObj = createAudio(window.AudioContext||window.webkitAudioContext); audioObj.start(); }catch(_){} }
+  });
+  addEventListener('keyup', (e)=>{ const a = KEY[e.code]; if(!a) return; e.preventDefault(); held[a]=0; apply(); });
+
+  function resize(){ const s = Math.min(innerWidth/960, innerHeight/540); cv.style.width=(960*s)+'px'; cv.style.height=(540*s)+'px'; }
+  addEventListener('resize', resize); resize();
+
+  let last = performance.now(), acc = 0;
+  const STEP = 1000/60;
+  function frame(now){
+    let dtms = now - last; last = now; if(dtms>250) dtms=250; acc += dtms;
+    while(acc >= STEP){ step(g); acc -= STEP; }
+    updateFx(fx, g);
+    if(audioObj){ audioObj.setMuted(!!g.muted); audioObj.update(g, fx); }
+    ctx.clearRect(0,0,960,540);
+    draw(ctx, fx, g, 960, 540);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

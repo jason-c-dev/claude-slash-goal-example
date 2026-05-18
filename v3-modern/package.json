@@ -1,0 +1,11 @@
+{
+  "name": "void-lance-v3-modern",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VOID LANCE — modern era side-scrolling space shooter (deterministic engine, standalone build).",
+  "scripts": {
+    "build": "node build.mjs",
+    "playtest": "node playtest.mjs"
+  }
+}
